@@ -1,4 +1,6 @@
+import CommonCrypto
 import Foundation
+import Security
 import SQLite3
 
 struct CursorClient: Sendable {
@@ -432,7 +434,7 @@ struct CursorClient: Sendable {
             throw CursorError.authUnavailable("未找到 Cursor 本地登录状态，请先在 Cursor 中登录")
         }
 
-        let jwt = try readAccessToken(from: dbURL)
+        let jwt = try unwrapAccessToken(try readAccessToken(from: dbURL))
         guard !jwt.isEmpty else {
             throw CursorError.authUnavailable("Cursor accessToken 为空，请重新登录")
         }
@@ -517,6 +519,124 @@ struct CursorClient: Sendable {
         throw CursorError.authUnavailable("accessToken 格式无法解析")
     }
 
+    /// Cursor 3.27+ stores `cursorAuth/accessToken` as `cursor-safe-storage:v1:`
+    /// plus base64 Chromium Safe Storage ciphertext. The cookie still needs the JWT.
+    private func unwrapAccessToken(_ stored: String) throws -> String {
+        guard stored.hasPrefix(Self.sealedPrefix) else { return stored }
+        let encoded = String(stored.dropFirst(Self.sealedPrefix.count))
+        guard let blob = Data(base64Encoded: encoded) else {
+            throw CursorError.authUnavailable(Self.safeStorageMessage)
+        }
+        if let key = Self.safeStorage.encryptionKey(),
+           let plain = try? decryptSafeStorage(blob, key: key) {
+            return plain
+        }
+        for account in ["Cursor", "Cursor Key"] {
+            switch keychainPassword(account: account) {
+            case .found(let password):
+                let key = try deriveSafeStorageKey(password)
+                if let plain = try? decryptSafeStorage(blob, key: key) {
+                    Self.safeStorage.store(encryptionKey: key)
+                    return plain
+                }
+            case .missing:
+                continue
+            case .denied:
+                throw CursorError.authUnavailable(Self.safeStorageMessage)
+            }
+        }
+        throw CursorError.authUnavailable(Self.safeStorageMessage)
+    }
+
+    private func keychainPassword(account: String) -> KeychainPassword {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "Cursor Safe Storage",
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecSuccess, let data = result as? Data, !data.isEmpty {
+            return .found(data)
+        }
+        if status == errSecItemNotFound {
+            return .missing
+        }
+        return .denied
+    }
+
+    private func deriveSafeStorageKey(_ password: Data) throws -> Data {
+        var derived = Data(count: 16)
+        let salt = Data("saltysalt".utf8)
+        let deriveStatus = derived.withUnsafeMutableBytes { derivedBytes in
+            password.withUnsafeBytes { passwordBytes in
+                salt.withUnsafeBytes { saltBytes in
+                    CCKeyDerivationPBKDF(
+                        CCPBKDFAlgorithm(kCCPBKDF2),
+                        passwordBytes.bindMemory(to: Int8.self).baseAddress,
+                        password.count,
+                        saltBytes.bindMemory(to: UInt8.self).baseAddress,
+                        salt.count,
+                        CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA1),
+                        1003,
+                        derivedBytes.bindMemory(to: UInt8.self).baseAddress,
+                        16
+                    )
+                }
+            }
+        }
+        guard deriveStatus == kCCSuccess else {
+            throw CursorError.authUnavailable(Self.safeStorageMessage)
+        }
+        return derived
+    }
+
+    /// Chromium `v10` / `v11` payload. Do not drop a leading SHA-256; that step is Chrome cookie DB v24 only.
+    private func decryptSafeStorage(_ blob: Data, key: Data) throws -> String {
+        let prefix = blob.prefix(3)
+        guard prefix == Data("v10".utf8) || prefix == Data("v11".utf8) else {
+            throw CursorError.authUnavailable("Cursor 登录态加密格式不支持")
+        }
+        let ciphertext = blob.dropFirst(3)
+        let iv = Data(repeating: 0x20, count: 16)
+        var output = Data(count: ciphertext.count + kCCBlockSizeAES128)
+        var outputLength: size_t = 0
+        let cipherCount = ciphertext.count
+        let keyCount = key.count
+        let outputCapacity = output.count
+        let status = output.withUnsafeMutableBytes { outputBytes in
+            ciphertext.withUnsafeBytes { cipherBytes in
+                key.withUnsafeBytes { keyBytes in
+                    iv.withUnsafeBytes { ivBytes in
+                        CCCrypt(
+                            CCOperation(kCCDecrypt),
+                            CCAlgorithm(kCCAlgorithmAES),
+                            CCOptions(kCCOptionPKCS7Padding),
+                            keyBytes.baseAddress,
+                            keyCount,
+                            ivBytes.baseAddress,
+                            cipherBytes.baseAddress,
+                            cipherCount,
+                            outputBytes.baseAddress,
+                            outputCapacity,
+                            &outputLength
+                        )
+                    }
+                }
+            }
+        }
+        guard status == kCCSuccess else {
+            throw CursorError.authUnavailable(Self.safeStorageMessage)
+        }
+        let plain = output.prefix(outputLength)
+        guard let text = String(data: plain, encoding: .utf8), text.split(separator: ".").count == 3 else {
+            throw CursorError.authUnavailable("Cursor 登录态解密结果无效")
+        }
+        return text
+    }
+
     private func request(
         _ url: URL,
         method: String,
@@ -571,6 +691,33 @@ enum CursorError: LocalizedError {
 }
 
 private extension CursorClient {
+    static let sealedPrefix = "cursor-safe-storage:v1:"
+    static let safeStorageMessage = "无法读取 Cursor Safe Storage。若弹出钥匙串请点一次「始终允许」"
+    static let safeStorage = SafeStorageKey()
+
+    final class SafeStorageKey: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cachedEncryptionKey: Data?
+
+        func encryptionKey() -> Data? {
+            lock.lock()
+            defer { lock.unlock() }
+            return cachedEncryptionKey
+        }
+
+        func store(encryptionKey: Data) {
+            lock.lock()
+            cachedEncryptionKey = encryptionKey
+            lock.unlock()
+        }
+    }
+
+    enum KeychainPassword {
+        case found(Data)
+        case missing
+        case denied
+    }
+
     struct CursorSession: Sendable {
         let cookieValue: String
     }
