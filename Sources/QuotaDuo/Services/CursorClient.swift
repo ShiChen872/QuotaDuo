@@ -9,13 +9,62 @@ struct CursorClient: Sendable {
     private let aggregatedUsageURL = URL(string: "https://cursor.com/api/dashboard/get-aggregated-usage-events")!
     private let maximumPayloadSize = 1_048_576
 
-    /// Local credential probe (no network).
+    /// Local credential probe (no network, no Keychain prompt).
     func isConfigured() -> Bool {
-        (try? loadSession()) != nil
+        if let env = ProcessInfo.processInfo.environment["CURSOR_SESSION_TOKEN"], !env.isEmpty {
+            return true
+        }
+        if Self.loadGrokCursorSession(from: grokAuthFileURL()) != nil {
+            return true
+        }
+        return FileManager.default.fileExists(atPath: ideDatabaseURL().path)
     }
 
     func fetch() async throws -> ProviderUsage {
-        let session = try loadSession()
+        let candidates = sessionCandidates()
+        guard !candidates.isEmpty else {
+            throw CursorError.authUnavailable(
+                "未找到 Cursor / Grok CLI 本地登录状态，请先登录 Cursor 或运行 grok login"
+            )
+        }
+        return try await Self.fetchWithFallback(candidates: candidates) { candidate in
+            let session = try self.resolveSession(candidate)
+            return try await self.fetchUsage(session: session)
+        }
+    }
+
+    static func fetchWithFallback<Candidate, Output>(
+        candidates: [Candidate],
+        attempt: (Candidate) async throws -> Output
+    ) async throws -> Output {
+        var lastAuthError: Error?
+        for candidate in candidates {
+            do {
+                return try await attempt(candidate)
+            } catch {
+                if isAuthFailure(error) {
+                    lastAuthError = error
+                    continue
+                }
+                throw error
+            }
+        }
+        throw lastAuthError ?? CursorError.authUnavailable(
+            "Cursor / Grok 会话已失效，请重新登录 Cursor 或运行 grok login"
+        )
+    }
+
+    static func decodeTokenTotals(
+        from data: Data,
+        autoBucketModels: [String]? = nil
+    ) -> (total: Double, cursor: Double, other: Double, detailLine: String?)? {
+        guard let totals = TokenTotals(decoding: data, autoBucketModels: autoBucketModels) else {
+            return nil
+        }
+        return (totals.total, totals.cursor, totals.other, totals.detailLine())
+    }
+
+    private func fetchUsage(session: CursorSession) async throws -> ProviderUsage {
         let now = Date.now
 
         async let summaryOutcome: Result<Data, Error> = {
@@ -36,21 +85,24 @@ struct CursorClient: Sendable {
                 return .failure(error)
             }
         }()
-        async let tokenOutcome: TokenTotals? = {
+        async let aggregatedDataOutcome: Data? = {
             do {
-                let data = try await self.request(
+                return try await self.request(
                     self.aggregatedUsageURL,
                     method: "POST",
                     session: session,
                     body: Data("{\"teamId\":0}".utf8)
                 )
-                return TokenTotals(decoding: data)
             } catch {
                 return nil
             }
         }()
 
-        let (summaryResult, periodResult, tokenTotals) = await (summaryOutcome, periodOutcome, tokenOutcome)
+        let (summaryResult, periodResult, aggregatedData) = await (
+            summaryOutcome,
+            periodOutcome,
+            aggregatedDataOutcome
+        )
 
         var authFailures: [Error] = []
         var requestFailures: [Error] = []
@@ -306,6 +358,9 @@ struct CursorClient: Sendable {
         let ordered = orderedLabels.compactMap { seen[$0] }
             + seen.keys.filter { !orderedLabels.contains($0) }.sorted().compactMap { seen[$0] }
 
+        let tokenTotals = aggregatedData.flatMap {
+            TokenTotals(decoding: $0, autoBucketModels: period?.autoBucketModels)
+        }
         if let tokenLine = tokenTotals?.detailLine() {
             detail = detail.map { "\($0)\n\(tokenLine)" } ?? tokenLine
         }
@@ -420,38 +475,175 @@ struct CursorClient: Sendable {
         return text + suffix
     }
 
-    private func loadSession() throws -> CursorSession {
-        if let env = ProcessInfo.processInfo.environment["CURSOR_SESSION_TOKEN"], !env.isEmpty {
-            return CursorSession(cookieValue: normalizeCookie(env))
-        }
+    enum SessionCandidate: Sendable, Equatable {
+        case environment(String)
+        case grokAuth(CursorSession, isExpired: Bool)
+        case ideDatabase(URL)
+    }
 
-        let dbURL = FileManager.default.homeDirectoryForCurrentUser
+    struct CursorSession: Sendable, Equatable {
+        let cookieValue: String
+    }
+
+    func grokAuthFileURL() -> URL {
+        let home = ProcessInfo.processInfo.environment["GROK_HOME"]
+            .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".grok", isDirectory: true)
+        return home.appendingPathComponent("auth.json", isDirectory: false)
+    }
+
+    func ideDatabaseURL() -> URL {
+        FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(
                 "Library/Application Support/Cursor/User/globalStorage/state.vscdb",
                 isDirectory: false
             )
-        guard FileManager.default.fileExists(atPath: dbURL.path) else {
-            throw CursorError.authUnavailable("未找到 Cursor 本地登录状态，请先在 Cursor 中登录")
+    }
+
+    func sessionCandidates(now: Date = .now) -> [SessionCandidate] {
+        Self.buildSessionCandidates(
+            envToken: ProcessInfo.processInfo.environment["CURSOR_SESSION_TOKEN"],
+            grokAuthURL: grokAuthFileURL(),
+            ideDBURL: ideDatabaseURL(),
+            now: now
+        )
+    }
+
+    static func buildSessionCandidates(
+        envToken: String?,
+        grokAuthURL: URL,
+        ideDBURL: URL,
+        now: Date = .now
+    ) -> [SessionCandidate] {
+        if let envToken, !envToken.isEmpty {
+            return [.environment(envToken)]
         }
 
-        let jwt = try unwrapAccessToken(try readAccessToken(from: dbURL))
-        guard !jwt.isEmpty else {
-            throw CursorError.authUnavailable("Cursor accessToken 为空，请重新登录")
+        var candidates: [SessionCandidate] = []
+        let grok = loadGrokCursorSession(from: grokAuthURL, now: now)
+        let hasIDE = FileManager.default.fileExists(atPath: ideDBURL.path)
+
+        if let grok, !grok.isExpired {
+            candidates.append(.grokAuth(grok.session, isExpired: false))
+            if hasIDE {
+                candidates.append(.ideDatabase(ideDBURL))
+            }
+        } else {
+            if hasIDE {
+                candidates.append(.ideDatabase(ideDBURL))
+            }
+            if let grok {
+                candidates.append(.grokAuth(grok.session, isExpired: grok.isExpired))
+            }
+        }
+        return candidates
+    }
+
+    private func resolveSession(_ candidate: SessionCandidate) throws -> CursorSession {
+        switch candidate {
+        case .environment(let raw):
+            return CursorSession(cookieValue: Self.normalizeCookie(raw))
+        case .grokAuth(let session, _):
+            return session
+        case .ideDatabase(let dbURL):
+            return try loadIDESession(from: dbURL)
+        }
+    }
+
+    /// Reads Cursor OIDC session stored by Grok Build CLI (`~/.grok/auth.json`, mode 0600).
+    /// Prefers `"cursor::session"`, falling back to any Cursor OIDC entry (`cursor.com`).
+    static func loadGrokCursorSession(
+        from url: URL,
+        now: Date = .now
+    ) -> (session: CursorSession, isExpired: Bool)? {
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              ((attributes[.size] as? NSNumber)?.intValue ?? 0) <= 262_144,
+              let data = try? Data(contentsOf: url),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
         }
 
-        let payload = JWT.decodePayload(jwt)
+        let orderedEntries: [(String, [String: Any])] = {
+            var list: [(String, [String: Any])] = []
+            if let direct = root["cursor::session"] as? [String: Any] {
+                list.append(("cursor::session", direct))
+            }
+            for (name, raw) in root.sorted(by: { $0.key < $1.key }) where name != "cursor::session" {
+                if let entry = raw as? [String: Any] {
+                    list.append((name, entry))
+                }
+            }
+            return list
+        }()
+
+        for (name, entry) in orderedEntries {
+            guard let jwt = (entry["key"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !jwt.isEmpty,
+                  jwt.split(separator: ".").count == 3 else {
+                continue
+            }
+            guard isCursorGrokAuthEntry(name: name, entry: entry, jwt: jwt),
+                  let session = makeSession(fromJWT: jwt) else {
+                continue
+            }
+            let expiresAt = (entry["expires_at"] as? String).flatMap(parseISO8601)
+                ?? JWT.expiration(of: jwt)
+            let isExpired = expiresAt.map { $0 <= now } ?? false
+            return (session, isExpired)
+        }
+        return nil
+    }
+
+    private static func isCursorGrokAuthEntry(
+        name: String,
+        entry: [String: Any],
+        jwt: String
+    ) -> Bool {
+        if name == "cursor::session" {
+            return true
+        }
+        if let issuer = (entry["oidc_issuer"] as? String)?.lowercased(),
+           issuer.contains("cursor.com") || issuer.contains("cursor.sh") {
+            return true
+        }
+        guard let payload = JWT.decodePayload(jwt) else { return false }
+        let iss = (payload["iss"] as? String)?.lowercased() ?? ""
+        let aud = (payload["aud"] as? String)?.lowercased() ?? ""
+        return iss.contains("cursor.sh") || iss.contains("cursor.com") || aud.contains("cursor.com")
+    }
+
+    static func makeSession(fromJWT jwt: String) -> CursorSession? {
+        let trimmed = jwt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let payload = JWT.decodePayload(trimmed)
         let sub = payload?["sub"] as? String
         let cookie: String
         if let sub, !sub.isEmpty {
-            cookie = "\(sub)::\(jwt)"
+            cookie = "\(sub)::\(trimmed)"
         } else {
-            cookie = jwt
+            cookie = trimmed
         }
         return CursorSession(cookieValue: normalizeCookie(cookie))
     }
 
+    private func loadIDESession(from dbURL: URL) throws -> CursorSession {
+        guard FileManager.default.fileExists(atPath: dbURL.path) else {
+            throw CursorError.authUnavailable(
+                "未找到 Cursor / Grok CLI 本地登录状态，请先登录 Cursor 或运行 grok login"
+            )
+        }
+
+        let jwt = try unwrapAccessToken(try readAccessToken(from: dbURL))
+        guard let session = Self.makeSession(fromJWT: jwt) else {
+            throw CursorError.authUnavailable("Cursor accessToken 为空，请重新登录")
+        }
+        return session
+    }
+
     /// Prefer URL-encoded cookie value so `|` in OAuth subject is valid in Cookie header.
-    private func normalizeCookie(_ raw: String) -> String {
+    static func normalizeCookie(_ raw: String) -> String {
         if raw.contains("%") {
             return raw
         }
@@ -665,7 +857,9 @@ struct CursorClient: Sendable {
         }
         guard http.statusCode == 200 else {
             if http.statusCode == 401 || http.statusCode == 403 {
-                throw CursorError.authUnavailable("Cursor 会话已失效，请重新登录 Cursor 或设置 CURSOR_SESSION_TOKEN")
+                throw CursorError.authUnavailable(
+                    "Cursor / Grok 会话已失效，请重新登录 Cursor 或运行 grok login，或设置 CURSOR_SESSION_TOKEN"
+                )
             }
             throw CursorError.requestFailed("HTTP \(http.statusCode)")
         }
@@ -716,10 +910,6 @@ private extension CursorClient {
         case found(Data)
         case missing
         case denied
-    }
-
-    struct CursorSession: Sendable {
-        let cookieValue: String
     }
 
     struct UsageSummary: Decodable {
@@ -840,6 +1030,7 @@ private extension CursorClient {
         let apiPercentUsed: Double?
         let planUsage: PeriodPlanUsage?
         let billingCycleEnd: Date?
+        let autoBucketModels: [String]?
 
         enum CodingKeys: String, CodingKey {
             case autoPercentUsed
@@ -847,6 +1038,7 @@ private extension CursorClient {
             case planUsage
             case billingCycleEnd
             case billingCycleEndDate
+            case autoBucketModels
         }
 
         init(from decoder: Decoder) throws {
@@ -854,6 +1046,7 @@ private extension CursorClient {
             autoPercentUsed = try container.decodeIfPresent(Double.self, forKey: .autoPercentUsed)
             apiPercentUsed = try container.decodeIfPresent(Double.self, forKey: .apiPercentUsed)
             planUsage = try container.decodeIfPresent(PeriodPlanUsage.self, forKey: .planUsage)
+            autoBucketModels = try container.decodeIfPresent([String].self, forKey: .autoBucketModels)
             if let seconds = try? container.decodeIfPresent(Double.self, forKey: .billingCycleEnd) {
                 billingCycleEnd = Date(
                     timeIntervalSince1970: seconds > 10_000_000_000 ? seconds / 1000 : seconds
@@ -879,15 +1072,16 @@ private extension CursorClient {
         let apiPercentUsed: Double?
     }
 
-    struct TokenTotals: Sendable {
+    struct TokenTotals: Sendable, Equatable {
         let total: Double
         let cursor: Double
         let other: Double
 
-        init?(decoding data: Data) {
+        init?(decoding data: Data, autoBucketModels: [String]? = nil) {
             guard let payload = try? JSONDecoder().decode(AggregatedUsage.self, from: data) else {
                 return nil
             }
+            let autoSet = Set((autoBucketModels ?? []).map { $0.lowercased() })
             let headline = (payload.totalInputTokens ?? 0)
                 + (payload.totalOutputTokens ?? 0)
                 + (payload.totalCacheWriteTokens ?? 0)
@@ -896,7 +1090,7 @@ private extension CursorClient {
             var other = 0.0
             for row in payload.aggregations ?? [] {
                 let amount = row.tokenCount
-                if Self.isCursorModel(row) {
+                if Self.isCursorModel(row, autoBucketModels: autoSet) {
                     cursor += amount
                 } else {
                     other += amount
@@ -909,22 +1103,32 @@ private extension CursorClient {
             self.other = other
         }
 
-        /// Billing page: Cursor models (Grok / Composer) vs third-party models.
+        /// Billing page: Cursor / Grok models vs third-party models.
         func detailLine() -> String? {
             guard total > 0 else { return nil }
             let totalText = "Token \(CursorClient.formatTokenCount(total))"
             var parts: [String] = []
-            if cursor > 0 { parts.append("Cursor \(CursorClient.formatTokenCount(cursor))") }
+            if cursor > 0 { parts.append("Cursor/Grok \(CursorClient.formatTokenCount(cursor))") }
             if other > 0 { parts.append("其他 \(CursorClient.formatTokenCount(other))") }
             guard !parts.isEmpty else { return totalText }
             return "\(totalText)（\(parts.joined(separator: " · "))）"
         }
 
-        /// Grok and Composer draw from the Cursor pool. Tier 2 matches that pool
-        /// when a new first-party name does not contain those words.
-        private static func isCursorModel(_ row: ModelAggregation) -> Bool {
+        /// Grok, Composer, and Vega draw from the Cursor auto bucket.
+        /// Prefer `autoBucketModels` from current-period-usage when present; fall back to name/tier rules.
+        private static func isCursorModel(
+            _ row: ModelAggregation,
+            autoBucketModels: Set<String>
+        ) -> Bool {
             let name = row.modelIntent?.lowercased() ?? ""
-            if name.contains("grok") || name.contains("composer") || name.hasPrefix("cursor-") {
+            if !name.isEmpty, autoBucketModels.contains(name) {
+                return true
+            }
+            if name.contains("grok")
+                || name.contains("composer")
+                || name.hasPrefix("cursor-")
+                || name == "vega"
+                || name.hasPrefix("vega-") {
                 return true
             }
             return row.tier == 2

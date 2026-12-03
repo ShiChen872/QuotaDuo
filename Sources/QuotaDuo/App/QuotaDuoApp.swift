@@ -74,7 +74,7 @@ enum SmokeTest {
             await probe(name: "Codex", configured: CodexClient().isConfigured()) {
                 try await CodexClient().fetch()
             }
-            await probe(name: "Cursor", configured: CursorClient().isConfigured()) {
+            await probe(name: "Cursor / Grok", configured: CursorClient().isConfigured()) {
                 try await CursorClient().fetch()
             }
             await probe(name: "Claude", configured: ClaudeClient().isConfigured()) {

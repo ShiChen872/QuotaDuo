@@ -10,6 +10,11 @@ let package = Package(
         .executableTarget(
             name: "QuotaDuo",
             path: "Sources/QuotaDuo"
+        ),
+        .testTarget(
+            name: "QuotaDuoTests",
+            dependencies: ["QuotaDuo"],
+            path: "Tests/QuotaDuoTests"
         )
     ]
 )

@@ -12,7 +12,7 @@ enum ProviderID: String, Sendable, CaseIterable, Identifiable {
     var displayName: String {
         switch self {
         case .codex: return "Codex"
-        case .cursor: return "Cursor"
+        case .cursor: return "Cursor / Grok"
         case .claude: return "Claude"
         case .skywork: return "Skywork"
         case .agy: return "AGY"
