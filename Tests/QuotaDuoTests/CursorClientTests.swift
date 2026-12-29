@@ -166,6 +166,89 @@ struct CursorClientTests {
         #expect(triedNet == ["grok"])
     }
 
+    @Test("Sends the JWT as Bearer to api2 and the cookie to the web fallback")
+    func backendRequests() throws {
+        let jwt = makeJWT(payload: ["sub": "auth0|user_abc"])
+        let session = try #require(CursorClient.makeSession(fromJWT: jwt))
+        #expect(session.accessToken == jwt)
+
+        let api = CursorClient.makeRequest(
+            CursorClient.Backend.api.currentPeriodURL,
+            method: "POST",
+            session: session,
+            backend: .api,
+            body: Data("{}".utf8)
+        )
+        #expect(api.url?.host == "api2.cursor.sh")
+        #expect(api.value(forHTTPHeaderField: "Authorization") == "Bearer \(jwt)")
+        #expect(api.value(forHTTPHeaderField: "Connect-Protocol-Version") == "1")
+        #expect(api.value(forHTTPHeaderField: "Cookie") == nil)
+
+        let web = CursorClient.makeRequest(
+            CursorClient.Backend.web.usageSummaryURL,
+            method: "GET",
+            session: session,
+            backend: .web,
+            body: nil
+        )
+        #expect(web.url?.host == "cursor.com")
+        #expect(web.value(forHTTPHeaderField: "Cookie") == "WorkosCursorSessionToken=\(session.cookieValue)")
+        #expect(web.value(forHTTPHeaderField: "Authorization") == nil)
+
+        let env = CursorClient.CursorSession(cookieValue: "user_abc%3A%3A\(jwt)")
+        #expect(env.accessToken == jwt)
+        #expect(CursorClient.CursorSession(cookieValue: "opaque").accessToken == nil)
+    }
+
+    @Test("Treats 403 as a transient failure and 401 or the sign-in page as an expired session")
+    func responseClassification() {
+        #expect(CursorClient.responseError(status: 200, contentType: "application/json") == nil)
+        for error in [
+            CursorClient.responseError(status: 401, contentType: "application/json"),
+            CursorClient.responseError(status: 200, contentType: "text/html; charset=utf-8")
+        ] {
+            #expect(error.map(AuthErrorDetector.isAuthUnavailable) == true)
+        }
+        let blocked = CursorClient.responseError(status: 403, contentType: "application/json")
+        #expect(blocked != nil)
+        #expect(blocked.map(AuthErrorDetector.isAuthUnavailable) == false)
+    }
+
+    @Test("Falls back to the web backend and only hides the card when both reject the session")
+    func backendFallback() async throws {
+        let recovered = try await CursorClient.fetchAcrossBackends(
+            primary: { () async throws -> String in throw CursorError.requestFailed("HTTP 502") },
+            fallback: { "web" }
+        )
+        #expect(recovered == "web")
+
+        do {
+            _ = try await CursorClient.fetchAcrossBackends(
+                primary: { () async throws -> String in throw CursorError.authUnavailable("expired") },
+                fallback: { throw CursorError.authUnavailable("expired") }
+            )
+            Issue.record("Expected auth failure")
+        } catch {
+            #expect(AuthErrorDetector.isAuthUnavailable(error))
+        }
+
+        var tried: [String] = []
+        do {
+            _ = try await CursorClient.fetchWithFallback(candidates: ["grok", "ide"]) { name -> String in
+                tried.append(name)
+                return try await CursorClient.fetchAcrossBackends(
+                    primary: { throw CursorError.authUnavailable("expired") },
+                    fallback: { throw CursorError.requestFailed("HTTP 403") }
+                )
+            }
+            Issue.record("Expected failure")
+        } catch {
+            #expect(!AuthErrorDetector.isAuthUnavailable(error))
+            #expect(error is CursorError)
+        }
+        #expect(tried == ["grok", "ide"])
+    }
+
     @Test("Classifies Grok, Vega, and autoBucketModels into Cursor/Grok token pool")
     func tokenPoolClassification() throws {
         let payload: [String: Any] = [

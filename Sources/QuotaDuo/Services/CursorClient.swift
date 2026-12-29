@@ -4,10 +4,43 @@ import Security
 import SQLite3
 
 struct CursorClient: Sendable {
-    private let usageSummaryURL = URL(string: "https://cursor.com/api/usage-summary")!
-    private let currentPeriodURL = URL(string: "https://cursor.com/api/dashboard/get-current-period-usage")!
-    private let aggregatedUsageURL = URL(string: "https://cursor.com/api/dashboard/get-aggregated-usage-events")!
     private let maximumPayloadSize = 1_048_576
+
+    /// `api2.cursor.sh` is the backend the desktop client uses with a Bearer JWT.
+    /// `cursor.com` sits behind Vercel and intermittently answers the same session with 403,
+    /// so the cookie-based web dashboard is only the fallback.
+    enum Backend: Sendable {
+        case api
+        case web
+
+        var usageSummaryURL: URL {
+            switch self {
+            case .api: URL(string: "https://api2.cursor.sh/auth/usage-summary")!
+            case .web: URL(string: "https://cursor.com/api/usage-summary")!
+            }
+        }
+
+        var currentPeriodURL: URL {
+            switch self {
+            case .api: URL(string: "https://api2.cursor.sh/aiserver.v1.DashboardService/GetCurrentPeriodUsage")!
+            case .web: URL(string: "https://cursor.com/api/dashboard/get-current-period-usage")!
+            }
+        }
+
+        var aggregatedUsageURL: URL {
+            switch self {
+            case .api: URL(string: "https://api2.cursor.sh/aiserver.v1.DashboardService/GetAggregatedUsageEvents")!
+            case .web: URL(string: "https://cursor.com/api/dashboard/get-aggregated-usage-events")!
+            }
+        }
+
+        var planInfoURL: URL {
+            switch self {
+            case .api: URL(string: "https://api2.cursor.sh/aiserver.v1.DashboardService/GetPlanInfo")!
+            case .web: URL(string: "https://cursor.com/api/dashboard/get-plan-info")!
+            }
+        }
+    }
 
     /// Local credential probe (no network, no Keychain prompt).
     func isConfigured() -> Bool {
@@ -41,9 +74,14 @@ struct CursorClient: Sendable {
         for candidate in candidates {
             do {
                 return try await attempt(candidate)
+            } catch let unconfirmed as UnconfirmedAuthFailure {
+                lastAuthError = unconfirmed.underlying
+                continue
             } catch {
                 if isAuthFailure(error) {
-                    lastAuthError = error
+                    if lastAuthError == nil || isAuthFailure(lastAuthError!) {
+                        lastAuthError = error
+                    }
                     continue
                 }
                 throw error
@@ -65,19 +103,62 @@ struct CursorClient: Sendable {
     }
 
     private func fetchUsage(session: CursorSession) async throws -> ProviderUsage {
+        guard session.accessToken != nil else {
+            return try await fetchUsage(session: session, backend: .web)
+        }
+        return try await Self.fetchAcrossBackends(
+            primary: { try await self.fetchUsage(session: session, backend: .api) },
+            fallback: { try await self.fetchUsage(session: session, backend: .web) }
+        )
+    }
+
+    /// Falls back to the web dashboard when the desktop backend cannot serve this session.
+    /// Only reports an auth failure when both backends reject the session, so a blocked
+    /// web request keeps the last successful reading on screen.
+    static func fetchAcrossBackends<Output>(
+        primary: () async throws -> Output,
+        fallback: () async throws -> Output
+    ) async throws -> Output {
+        do {
+            return try await primary()
+        } catch let primaryError {
+            if primaryError is CancellationError || Task.isCancelled {
+                throw primaryError
+            }
+            do {
+                return try await fallback()
+            } catch let fallbackError {
+                if isAuthFailure(primaryError) {
+                    if isAuthFailure(fallbackError) {
+                        throw fallbackError
+                    }
+                    throw UnconfirmedAuthFailure(underlying: fallbackError)
+                }
+                throw primaryError
+            }
+        }
+    }
+
+    private func fetchUsage(session: CursorSession, backend: Backend) async throws -> ProviderUsage {
         let now = Date.now
 
         async let summaryOutcome: Result<Data, Error> = {
-            do { return .success(try await self.request(self.usageSummaryURL, method: "GET", session: session, body: nil)) }
-            catch { return .failure(error) }
+            do {
+                return .success(
+                    try await self.request(backend.usageSummaryURL, method: "GET", session: session, backend: backend, body: nil)
+                )
+            } catch {
+                return .failure(error)
+            }
         }()
         async let periodOutcome: Result<Data, Error> = {
             do {
                 return .success(
                     try await self.request(
-                        self.currentPeriodURL,
+                        backend.currentPeriodURL,
                         method: "POST",
                         session: session,
+                        backend: backend,
                         body: Data("{}".utf8)
                     )
                 )
@@ -88,9 +169,10 @@ struct CursorClient: Sendable {
         async let aggregatedDataOutcome: Data? = {
             do {
                 return try await self.request(
-                    self.aggregatedUsageURL,
+                    backend.aggregatedUsageURL,
                     method: "POST",
                     session: session,
+                    backend: backend,
                     body: Data("{\"teamId\":0}".utf8)
                 )
             } catch {
@@ -213,7 +295,10 @@ struct CursorClient: Sendable {
 
                 if !lines.contains(where: { $0.label == "Plan" }), let usedPct {
                     let money: String?
-                    if let usedCents, let limitCents {
+                    if let split = bonusSplit(summaryPlan: summary?.individualUsage?.plan, periodPlan: plan) {
+                        money = split.subtitle
+                        detail = split.detail
+                    } else if let usedCents, let limitCents {
                         let text = "\(formatCents(usedCents)) / \(formatCents(limitCents))"
                         money = text
                         detail = detail ?? "已用 \(text)"
@@ -358,6 +443,18 @@ struct CursorClient: Sendable {
         let ordered = orderedLabels.compactMap { seen[$0] }
             + seen.keys.filter { !orderedLabels.contains($0) }.sorted().compactMap { seen[$0] }
 
+        if planName == nil,
+           let data = try? await request(
+               backend.planInfoURL,
+               method: "POST",
+               session: session,
+               backend: backend,
+               body: Data("{}".utf8)
+           ),
+           let info = try? JSONDecoder().decode(PlanInfoResponse.self, from: data) {
+            planName = info.planInfo?.planName?.capitalized
+        }
+
         let tokenTotals = aggregatedData.flatMap {
             TokenTotals(decoding: $0, autoBucketModels: period?.autoBucketModels)
         }
@@ -376,6 +473,12 @@ struct CursorClient: Sendable {
             fetchedAt: now,
             detail: detail
         )
+    }
+
+    /// The desktop backend rejected the session, but the web fallback failed for another reason.
+    /// The next candidate is still tried; if none works, the non-auth error is reported.
+    struct UnconfirmedAuthFailure: Error {
+        let underlying: Error
     }
 
     private static func isAuthFailure(_ error: Error) -> Bool {
@@ -483,6 +586,19 @@ struct CursorClient: Sendable {
 
     struct CursorSession: Sendable, Equatable {
         let cookieValue: String
+
+        /// The JWT inside `sub::jwt`, used as the Bearer token for `api2.cursor.sh`.
+        var accessToken: String? {
+            var decoded = cookieValue.removingPercentEncoding ?? cookieValue
+            if let range = decoded.range(of: "WorkosCursorSessionToken=") {
+                decoded = String(decoded[range.upperBound...])
+                decoded = decoded.removingPercentEncoding ?? decoded
+            }
+            let jwt = decoded.components(separatedBy: "::").last?
+                .split(separator: ";").first
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+            return jwt.split(separator: ".").count == 3 ? jwt : nil
+        }
     }
 
     func grokAuthFileURL() -> URL {
@@ -829,39 +945,75 @@ struct CursorClient: Sendable {
         return text
     }
 
-    private func request(
+    static func makeRequest(
         _ url: URL,
         method: String,
         session: CursorSession,
+        backend: Backend,
         body: Data?
-    ) async throws -> Data {
+    ) -> URLRequest {
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.timeoutInterval = 15
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("https://cursor.com", forHTTPHeaderField: "Origin")
-        request.setValue("https://cursor.com/dashboard", forHTTPHeaderField: "Referer")
-        request.setValue(
-            "WorkosCursorSessionToken=\(session.cookieValue)",
-            forHTTPHeaderField: "Cookie"
-        )
+        switch backend {
+        case .api:
+            request.setValue("Bearer \(session.accessToken ?? "")", forHTTPHeaderField: "Authorization")
+            if body != nil {
+                request.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
+            }
+        case .web:
+            request.setValue("https://cursor.com", forHTTPHeaderField: "Origin")
+            request.setValue("https://cursor.com/dashboard", forHTTPHeaderField: "Referer")
+            request.setValue(
+                "WorkosCursorSessionToken=\(session.cookieValue)",
+                forHTTPHeaderField: "Cookie"
+            )
+        }
         if body != nil {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = body
         }
+        return request
+    }
 
+    /// 401 means the session is invalid. 403 is also what the edge returns for a valid
+    /// session, so it is reported as a request failure and the previous reading stays.
+    static func responseError(status: Int, contentType: String?) -> CursorError? {
+        let expired = CursorError.authUnavailable(
+            "Cursor / Grok 会话已失效，请重新登录 Cursor 或运行 grok login，或设置 CURSOR_SESSION_TOKEN"
+        )
+        switch status {
+        case 200:
+            // An expired web session can be answered with the HTML sign-in page.
+            return contentType?.lowercased().contains("text/html") == true ? expired : nil
+        case 401:
+            return expired
+        case 403:
+            return .requestFailed("HTTP 403，服务端暂时拒绝访问")
+        default:
+            return .requestFailed("HTTP \(status)")
+        }
+    }
+
+    private func request(
+        _ url: URL,
+        method: String,
+        session: CursorSession,
+        backend: Backend,
+        body: Data?
+    ) async throws -> Data {
+        let request = Self.makeRequest(url, method: method, session: session, backend: backend, body: body)
         let (data, response) = try await ReachableHTTP.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw CursorError.requestFailed("无响应")
         }
-        guard http.statusCode == 200 else {
-            if http.statusCode == 401 || http.statusCode == 403 {
-                throw CursorError.authUnavailable(
-                    "Cursor / Grok 会话已失效，请重新登录 Cursor 或运行 grok login，或设置 CURSOR_SESSION_TOKEN"
-                )
-            }
-            throw CursorError.requestFailed("HTTP \(http.statusCode)")
+        if let error = Self.responseError(
+            status: http.statusCode,
+            contentType: backend == .web ? http.value(forHTTPHeaderField: "Content-Type") : nil
+        ) {
+            throw error
         }
         guard data.count <= maximumPayloadSize else {
             throw CursorError.requestFailed("响应过大")
@@ -1053,11 +1205,24 @@ private extension CursorClient {
                 )
             } else if let text = try container.decodeIfPresent(String.self, forKey: .billingCycleEnd)
                 ?? container.decodeIfPresent(String.self, forKey: .billingCycleEndDate) {
-                billingCycleEnd = parseISO8601(text)
+                if let seconds = Double(text) {
+                    billingCycleEnd = Date(
+                        timeIntervalSince1970: seconds > 10_000_000_000 ? seconds / 1000 : seconds
+                    )
+                } else {
+                    billingCycleEnd = parseISO8601(text)
+                }
             } else {
                 billingCycleEnd = nil
             }
         }
+    }
+
+    struct PlanInfoResponse: Decodable {
+        struct PlanInfo: Decodable {
+            let planName: String?
+        }
+        let planInfo: PlanInfo?
     }
 
     struct PeriodPlanUsage: Decodable {

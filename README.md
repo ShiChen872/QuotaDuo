@@ -46,7 +46,7 @@ swift build && .build/debug/QuotaDuo --smoke-test
 | Provider | 来源 | 接口 |
 |----------|------|------|
 | Codex | `~/.codex/auth.json` | `GET https://chatgpt.com/backend-api/wham/usage`（token 临近过期或 401 时 OAuth refresh 并写回） |
-| Cursor / Grok | 优先 `~/.grok/auth.json`（Grok Build CLI 的 `cursor::session`，无需钥匙串）；失效或缺失时回退 Cursor IDE `state.vscdb` → `cursorAuth/accessToken`（`cursor-safe-storage:v1` 用钥匙串解开） | `usage-summary` / `get-current-period-usage`；token 总数来自 `get-aggregated-usage-events` |
+| Cursor / Grok | 优先 `~/.grok/auth.json`（Grok Build CLI 的 `cursor::session`，无需钥匙串）；失效或缺失时回退 Cursor IDE `state.vscdb` → `cursorAuth/accessToken`（`cursor-safe-storage:v1` 用钥匙串解开） | 优先 `api2.cursor.sh`（Bearer）：`/auth/usage-summary`、`DashboardService/GetCurrentPeriodUsage`、`GetAggregatedUsageEvents`；失败时回退 `cursor.com` 网页接口 |
 | Claude | `~/.claude/.credentials.json`、Keychain `Claude Code-credentials`，或 `CLAUDE_CODE_OAUTH_TOKEN` | `GET https://api.anthropic.com/api/oauth/usage`（必要时刷新 OAuth） |
 | Skywork | Chrome Cookie（首次解密后缓存到 `~/.config/quotaduo/skywork.json`），或 `SKYWORK_COOKIE` | 自动刷新只打 `get_user_benefits`（合计）。点击刷新再打一次 `detail` 读会员 / 充值 / 登录和到期；`630120` 时停止并不再重试，退回合计 |
 
